@@ -710,6 +710,11 @@
             android:title="@string/title_gamepad_radial_wheel"
             android:dialogMessage="@string/summary_gamepad_radial_wheel"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="gamepad_at_login"
+            android:title="@string/title_gamepad_at_login"
+            android:dialogMessage="@string/summary_gamepad_at_login"
+            android:defaultValue="true" />
         <com.limelight.preferences.MaterialListPreference
             android:key="analog_scrolling"
             android:title="@string/title_analog_scrolling"

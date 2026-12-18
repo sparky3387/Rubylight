@@ -95,6 +95,9 @@ pub(super) async fn session(State(h): State<Shared>, Extension(c): Extension<Con
     let snapshot = h.session_snapshot();
     let mut view = native::session_view(&snapshot, &client);
     view.microphone_busy = mic::busy_for(&h, &client.uuid);
+    // The Windows secure desktop (lock / PIN / UAC). A client with Gamepad at login on uses it to
+    // drop controller mouse emulation so the pad can type the PIN.
+    view.secure_desktop = butterpollo_win_io::input::secure_desktop_shown();
     view.moved_to = native::moved_view(h.moved_note(&client.uuid), &client);
     view.owns_game = h.owns_game(&client.uuid);
     view.press_failed = h.press_failed(&client.uuid);

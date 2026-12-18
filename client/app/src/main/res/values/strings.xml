@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="title_gamepad_at_login">Gamepad at sign-in</string>
+    <string name="summary_gamepad_at_login">At the Windows lock, PIN, or UAC screen, switch the controller out of mouse mode to a gamepad so it can sign in. A mouse can move and click but can\'t type a PIN. Needs a host that reports the secure desktop.</string>
     <string name="title_packed_444">Full chroma</string>
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Shifts the latest frame during mouse or right-stick camera turns for instant visual response. Requires PC support (uses HDR10 on Dolby Vision screens).</string>

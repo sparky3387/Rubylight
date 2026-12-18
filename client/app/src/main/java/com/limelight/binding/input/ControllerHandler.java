@@ -605,6 +605,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
      */
     public void toggleMouseEmulationFromMenu() { gamepad.toggleMouseEmulationFromMenu(); }
 
+    /** The login guard reports the host's Windows secure-desktop state (main thread). See {@link ControllerGamepadRouter#setLoginGamepadForced}. */
+    public void setLoginGamepadForced(boolean forced) { gamepad.setLoginGamepadForced(forced); }
+
     @Override
     public void reportControllerState(int controllerId, int buttonFlags, float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY, float leftTrigger, float rightTrigger) {

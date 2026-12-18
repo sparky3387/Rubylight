@@ -5,4 +5,6 @@
     <string name="stream_av1_decoder_missing">This device can’t play AV1, so the stream uses another codec.</string>
     <string name="stream_mouse_mode_on">Controller mouse mode enabled</string>
     <string name="stream_mouse_mode_off">Controller mouse mode disabled</string>
+    <string name="stream_mouse_mode_login_off">Sign-in screen: controller switched to a gamepad so you can enter your PIN</string>
+    <string name="stream_mouse_mode_login_blocked">Mouse mode is off on the sign-in screen — use the gamepad to enter your PIN</string>
 </resources>

@@ -137,6 +137,11 @@ pub struct Session {
     /// `session.mic_only` in its features.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub microphone_busy: bool,
+    /// True while the host is at the Windows secure desktop (lock / PIN / UAC). The host sets it
+    /// from `secure_desktop_shown()`; a client with Gamepad at login on uses it to drop controller
+    /// mouse emulation so the pad can type the PIN. Absent (false) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secure_desktop: bool,
     /// The running game and the device playing it, when that is another device; for callers
     /// with List or View permission. Only when the host lists `session.continue_here` in its
     /// features.
