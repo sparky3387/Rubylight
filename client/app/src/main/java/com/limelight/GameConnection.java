@@ -67,6 +67,7 @@ final class GameConnection {
     long moveWatchHandle;
     Runnable moveWatchTask;
     android.app.Dialog moveWatchDialog;
+    private com.limelight.binding.input.LoginGamepadGuard loginGamepadGuard;
 
     static final long STOP_REPORT_MS = 10_000;
     static final long USB_DETACH_WAIT_MS = 500;
@@ -268,6 +269,7 @@ final class GameConnection {
         }
         destroyMoveWatch();
         launchCurtain.end();
+        if (loginGamepadGuard != null) { loginGamepadGuard.stop(); loginGamepadGuard = null; }
         if (hostLossWatch != null) hostLossWatch.stop();
         if (openPlaySettled != null) game.bitrateHandler.removeCallbacks(openPlaySettled);
         game.adaptation.stopFoundationAbr();
@@ -522,6 +524,13 @@ final class GameConnection {
                     ? game.app.getAppUuid() : game.conn.getHostDetails().runningGameUuid;
             game.touchInput.updateGameTouchProfile();
             game.controllerHandler.resendControllerArrivals();
+            // Drop controller mouse emulation at the Windows secure desktop so the pad can type the PIN.
+            if (loginGamepadGuard == null && game.controllerHandler != null) {
+                loginGamepadGuard = new com.limelight.binding.input.LoginGamepadGuard(
+                        game.controllerHandler,
+                        () -> game.conn != null ? game.conn.nativeApiClient() : null);
+            }
+            if (loginGamepadGuard != null) loginGamepadGuard.start();
             game.overlays.updateHardwareMetricsPolling();
             LimeLog.info("Stream connected");
             game.connecting = false;

@@ -1107,6 +1107,12 @@ type = "String"
 value = "gamepad_radial_wheel"
 
 [[android_const]]
+name = "GAMEPAD_AT_LOGIN_PREF_STRING"
+vis = "package"
+type = "String"
+value = "gamepad_at_login"
+
+[[android_const]]
 name = "MOUSE_EMULATION_FIXED_STEP_STRING"
 vis = "package"
 type = "String"
@@ -2684,6 +2690,15 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 advice = "Hold Start for about 0.4 s during a stream to open an 8-sector quick wheel for Control Center, mouse mode, keyboard, HUD cycle, Windows shortcuts, mic/clip, and cancelable disconnect. Short-tapping Start still passes to the game, and leaving this off adds zero Start delay."
+
+[[android_setting]]
+key = "gamepad_at_login"
+category = "category_gamepad_settings"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "At the Windows sign-in screen (lock, PIN, or UAC), take the controller out of mouse mode and present it as a gamepad so it can sign in; a mouse can move and click but cannot type a PIN. Needs a host that reports the secure desktop."
 
 [[android_setting]]
 key = "analog_scrolling"

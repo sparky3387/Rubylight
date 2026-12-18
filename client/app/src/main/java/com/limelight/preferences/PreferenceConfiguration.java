@@ -73,6 +73,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public String language;
     /** Physical controllers reach the PC: Controllers is not Off. */
     public boolean sendControllers = true;
+    /** Drop controller mouse emulation at the Windows secure desktop (lock / PIN) so the pad can type the PIN. */
+    public boolean gamepadAtLogin = true;
     public boolean smallIconMode, multiController, usbDriver, usbDualSense, usbDualSenseHaptics, usbSwitchPro, flipFaceButtons;
     /** Opt-in: convert authored DualSense waveform PCM into standard gamepad rumble on non-waveform pads. */
     public volatile boolean waveformRumbleFallback;

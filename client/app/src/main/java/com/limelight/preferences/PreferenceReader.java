@@ -270,6 +270,10 @@ final class PreferenceReader {
         config.smallIconMode = prefs.getBoolean(SMALL_ICONS_PREF_STRING, PreferenceResolution.getDefaultSmallMode(context));
         config.multiController = prefs.getBoolean(MULTI_CONTROLLER_PREF_STRING, DEFAULT_MULTI_CONTROLLER);
         config.sendControllers = prefs.getBoolean(SEND_CONTROLLERS_PREF_STRING, true);
+        // When on (default), the stream drops controller mouse emulation while the host is at the
+        // Windows secure desktop (lock / PIN / UAC) so the pad can type the PIN. Raw key for now;
+        // promote to the settings catalog for a real UI toggle later.
+        config.gamepadAtLogin = prefs.getBoolean(GAMEPAD_AT_LOGIN_PREF_STRING, true);
         config.usbDriver = prefs.getBoolean(USB_DRIVER_PREF_SRING, DEFAULT_USB_DRIVER);
         config.usbDualSense = prefs.getBoolean(USB_DUALSENSE_PREF_STRING, false);
         config.usbDualSenseHaptics = config.usbDualSense && prefs.getBoolean("checkbox_usb_dualsense_haptics", false);

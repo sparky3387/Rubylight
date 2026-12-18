@@ -671,6 +671,8 @@ pub fn session_view(snapshot: &SessionSnapshot, caller: &Client) -> Session {
         radeon_profile: snapshot.radeon_profile.clone().filter(|_| details),
         // The host's microphone receiver knows this, not the snapshot; it sets it.
         microphone_busy: false,
+        // The host's input layer knows the Windows secure desktop, not the snapshot; it sets it.
+        secure_desktop: false,
         playing_on: snapshot
             .holder
             .as_ref()

@@ -597,7 +597,55 @@ final class ControllerGamepadRouter {
         }
     }
 
+    /**
+     * Set by the login guard while the host is at the Windows secure desktop (lock / PIN / UAC). While
+     * true (and {@code gamepadAtLogin} is on) every controller's mouse emulation is silenced so the pad
+     * is a gamepad that can type the PIN; it cannot be re-armed until the secure desktop clears.
+     */
+    private volatile boolean loginGamepadForced;
+
+    private boolean loginForced() {
+        return loginGamepadForced && handler.prefConfig.gamepadAtLogin;
+    }
+
+    /**
+     * The login guard reports the host's secure-desktop state (main thread). On the rising edge every
+     * active controller mouse turns off so the pad types the PIN; {@link #mouseSilenced} then blocks
+     * re-entry until it clears.
+     */
+    void setLoginGamepadForced(boolean forced) {
+        if (!handler.prefConfig.gamepadAtLogin || forced == loginGamepadForced) {
+            return;
+        }
+        loginGamepadForced = forced;
+        if (forced) {
+            boolean exited = false;
+            for (ControllerHandler.GenericControllerContext context : mouseContexts()) {
+                if (context.mouseEmulationActive) {
+                    forceExitMouseEmulation(context);
+                    exited = true;
+                }
+            }
+            // Mouse mode went off under the user: say why, through the same toast the toggle uses.
+            if (exited) {
+                Toast.makeText(handler.activityContext,
+                        R.string.stream_mouse_mode_login_off, Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    /** Turn a context's mouse emulation off, like the toggle's off path but without the toast. */
+    private void forceExitMouseEmulation(ControllerHandler.GenericControllerContext context) {
+        handler.mainThreadHandler.removeCallbacks(context.mouseEmulationRunnable);
+        context.mouseEmulationActive = false;
+        context.resetMouseEmulationState();
+        releaseMouseButtons(context);
+    }
+
     boolean mouseSilenced(ControllerHandler.GenericControllerContext context) {
+        if (loginForced()) {
+            return true;
+        }
         return !handler.prefConfig.sendControllers && context != handler.defaultContext;
     }
 
@@ -674,6 +722,11 @@ final class ControllerGamepadRouter {
     void toggleMouseEmulation(ControllerHandler.GenericControllerContext context) {
         // Mouse mode does not turn on for a pad whose mouse is silenced; turning it off always works.
         if (!context.mouseEmulationActive && mouseSilenced(context)) {
+            // At the sign-in screen say why the request did nothing, rather than silently ignoring it.
+            if (loginForced()) {
+                Toast.makeText(handler.activityContext,
+                        R.string.stream_mouse_mode_login_blocked, Toast.LENGTH_SHORT).show();
+            }
             return;
         }
         handler.mainThreadHandler.removeCallbacks(context.mouseEmulationRunnable);
