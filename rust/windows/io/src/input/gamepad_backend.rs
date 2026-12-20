@@ -365,6 +365,8 @@ impl Backend {
         if let Self::Vigem(client) = self {
             return client.plug(slot, profile);
         }
+        // xinputhid loads with the first pad and delivers only to the dwm its state names.
+        super::xinputhid_target::ensure_live_dwm();
         if let Self::Xinput(client) = self {
             return client.plug(slot);
         }

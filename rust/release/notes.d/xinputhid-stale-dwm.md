@@ -1,0 +1,2 @@
+# Gamepad at the lock screen after sleep
+- **The controller works at the Windows lock screen after sleep or hibernation again.** After a second Windows session had been opened and closed (for example through "I forgot my PIN" or another user signing in), Windows' gamepad filter could go on delivering to that session's window manager after it was gone, so a streamed controller did nothing at the lock screen after the next wake, and the on-screen PIN pad never opened. The host now points the filter back at the console's window manager before it creates a controller.

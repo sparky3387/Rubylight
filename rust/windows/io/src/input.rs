@@ -45,6 +45,7 @@ mod vigem;
 mod virtual_hid;
 mod virtual_route;
 mod xinput_pad;
+mod xinputhid_target;
 
 pub use administrator::{administrator_needed, limit_gamepad};
 pub use desktop::{
